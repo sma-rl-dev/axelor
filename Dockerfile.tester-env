@@ -1,0 +1,83 @@
+# syntax=docker/dockerfile:1.7
+#
+# Editable-source image for Axelor Open Suite.
+#
+# The build context is THIS checkout (open-suite-webapp v9.2.1) with the
+# modules/axelor-open-suite submodule populated at v9.2.1. Unlike the upstream
+# axelor-docker Dockerfile, nothing is cloned from GitHub: both the webapp and
+# the module tree are COPYed from the local working tree, so a source mutation
+# is a one-line edit followed by a rebuild.
+#
+# Cold-build caching strategy:
+#   * Gradle dependency downloads, wrapper distribution and the Gradle build
+#     cache live in BuildKit cache mounts (/root/.gradle, /app/.gradle). They
+#     survive `COPY . .` layer changes, so a source-only mutation reuses every
+#     downloaded artifact and restores unchanged compile tasks from the build
+#     cache (--build-cache).
+#   * The front-end (node-gradle) caches node itself and yarn packages under
+#     /root/.gradle too, so node/yarn downloads are not repeated either.
+
+FROM eclipse-temurin:21-jdk AS builder
+
+ARG GRADLE_JVMARGS=-Xmx6g
+ARG GRADLE_WORKERS=8
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends unzip ca-certificates curl && \
+    rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# Copy the editable tree. .dockerignore keeps .git, build outputs and
+# node_modules out of the context.
+COPY . .
+
+# Everything the upstream Dockerfile does, minus the git clone.
+RUN --mount=type=cache,target=/root/.gradle,sharing=locked \
+    --mount=type=cache,target=/app/.gradle,sharing=locked \
+    ./gradlew --no-daemon --build-cache --max-workers="${GRADLE_WORKERS}" \
+      -Dorg.gradle.jvmargs="${GRADLE_JVMARGS}" \
+      -x test -x check -x spotlessApply build && \
+    mkdir -p /app/webapps/ROOT /app/reports && \
+    unzip -q -o /app/build/libs/*.war -d /app/webapps/ROOT/ && \
+    if ls /app/build/libs/*-reports.zip 1> /dev/null 2>&1; then \
+      unzip -q -o /app/build/libs/*-reports.zip -d /app/reports/; \
+    fi
+
+
+FROM tomcat:10.1.50-jdk21-temurin AS runner
+
+ENV LANG=en_US.UTF-8 \
+    LANGUAGE=en_US:en \
+    LC_ALL=en_US.UTF-8 \
+    TZ=UTC \
+    CATALINA_OPTS="-server" \
+    APP_MODE=dev \
+    APP_LANGUAGE=en \
+    APP_DEMO_DATA=true \
+    LOG_LEVEL=INFO \
+    JAVA_XMX=4096m \
+    APP_DATA_BASE_DIR=/data
+
+# psql/createdb/pg_dump/pg_restore are needed at boot (unaccent extension) and
+# by the host-side reset snapshot path. fonts are needed by the report engine.
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+      postgresql-client curl fontconfig fonts-dejavu-core locales tzdata && \
+    sed -i '/en_US.UTF-8/s/^# //g' /etc/locale.gen && \
+    locale-gen && \
+    ln -snf /usr/share/zoneinfo/${TZ} /etc/localtime && \
+    echo "${TZ}" > /etc/timezone && \
+    rm -rf /var/lib/apt/lists/* && \
+    mkdir -p /data/attachments /data/exports /data/temps /opt/axelor/reports && \
+    chmod -R 777 /data
+
+COPY --from=builder /app/webapps/ROOT ${CATALINA_HOME}/webapps/ROOT
+COPY --from=builder /app/reports/ /opt/axelor/reports/
+COPY docker-entrypoint.tester-env.sh /usr/local/bin/tester-env-entrypoint
+RUN chmod 755 /usr/local/bin/tester-env-entrypoint
+
+EXPOSE 8080
+
+ENTRYPOINT ["/usr/local/bin/tester-env-entrypoint"]
+CMD ["catalina.sh", "run"]

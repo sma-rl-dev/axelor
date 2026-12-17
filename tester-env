@@ -1,0 +1,381 @@
+#!/usr/bin/env bash
+# tester-env CLI for Axelor Open Suite.
+#
+# Baseline: open-suite-webapp v9.2.1 (a61e9206f00a40eb5b3cc83bd035e77efba61905)
+#           + modules/axelor-open-suite v9.2.1 (8d48b7f96f54d674c380881ce505f9ae0d4f35bf).
+#
+# Builds the app from this editable checkout with Dockerfile.tester-env
+# (Tomcat 10.1 / Temurin 21 runtime, postgres:16 database) and runs it through
+# docker-compose.tester-env.yml. Nothing is cloned inside the image.
+#
+# First boot imports the in-tree demo dataset (712 CSVs, English locale) and
+# creates admin/admin plus the demo role-scoped users. `deploy` snapshots the
+# seeded database with pg_dump into the <project>_db-snapshot volume; `reset`
+# restores that dump, which takes seconds instead of repeating a full module
+# install.
+#
+# RUN_ID scopes containers/volumes; IMAGE_TAG scopes the image (scripts/rl-env
+# exports both). Manual invocations default to no suffix and :dev.
+set -euo pipefail
+
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+COMPOSE_FILE="$SCRIPT_DIR/docker-compose.tester-env.yml"
+
+IMAGE_NAME="${IMAGE_TAG:-tester-env-axelor:dev}"
+RUN_ID="${RUN_ID:-}"
+PORT="${PORT:-18920}"
+
+APP_MODE="${APP_MODE:-dev}"
+APP_LANGUAGE="${APP_LANGUAGE:-en}"
+APP_DEMO_DATA="${APP_DEMO_DATA:-true}"
+APP_LOAD_APPS="${APP_LOAD_APPS:-all}"
+LOG_LEVEL="${LOG_LEVEL:-INFO}"
+JAVA_XMX="${JAVA_XMX:-4096m}"
+
+ADMIN_USER="${AXELOR_ADMIN_USER:-admin}"
+ADMIN_PASSWORD="${AXELOR_ADMIN_PASSWORD:-admin}"
+
+APP_URL="${TESTER_ENV_BROWSER_ORIGIN:-http://localhost:${PORT}}"
+LOCAL_URL="http://127.0.0.1:${PORT}"
+
+READY_TIMEOUT="${AXELOR_READY_TIMEOUT:-1800}"
+FIRST_BOOT_TIMEOUT="${AXELOR_FIRST_BOOT_TIMEOUT:-3600}"
+
+COOKIE_JAR=""
+
+log() { printf '==> %s\n' "$*"; }
+die() { printf '==> ERROR: %s\n' "$*" >&2; exit 1; }
+
+refresh_names() {
+  local suffix=""
+  [ -n "$RUN_ID" ] && suffix="-$RUN_ID"
+  PROJECT_NAME="tester-env-axelor${suffix}"
+  APP_URL="${TESTER_ENV_BROWSER_ORIGIN:-http://localhost:${PORT}}"
+  LOCAL_URL="http://127.0.0.1:${PORT}"
+}
+
+compose() {
+  DOCKER_BUILDKIT=1 \
+  IMAGE_TAG="$IMAGE_NAME" \
+  PORT="$PORT" \
+  APP_MODE="$APP_MODE" \
+  APP_LANGUAGE="$APP_LANGUAGE" \
+  APP_DEMO_DATA="$APP_DEMO_DATA" \
+  APP_LOAD_APPS="$APP_LOAD_APPS" \
+  LOG_LEVEL="$LOG_LEVEL" \
+  JAVA_XMX="$JAVA_XMX" \
+    docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" --project-directory "$SCRIPT_DIR" "$@"
+}
+
+need_docker() {
+  command -v docker >/dev/null 2>&1 || die "docker is required"
+  docker info >/dev/null 2>&1 || die "cannot talk to the Docker daemon"
+}
+
+http_code() {
+  # http_code <path> [extra curl args...]
+  local path="$1"; shift
+  curl -sS -o /dev/null -w '%{http_code}' --max-time 60 "$@" "${LOCAL_URL}${path}" 2>/dev/null || printf '000'
+}
+
+json_total() {
+  python3 -c '
+import json, sys
+try:
+    payload = json.load(sys.stdin)
+except Exception:
+    print(0); sys.exit(0)
+total = payload.get("total") if isinstance(payload, dict) else None
+print(total if isinstance(total, int) else 0)
+'
+}
+
+login() {
+  # login -> prints "<http code>" on failure or "<http code>\t<cookie jar>" on
+  # success. Setting COOKIE_JAR here is not enough: callers run this inside a
+  # command substitution (a subshell), so the jar path must travel via stdout.
+  local jar code
+  jar=$(mktemp)
+  code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 60 \
+    -c "$jar" -X POST -H 'Content-Type: application/json' \
+    -d "{\"username\":\"${ADMIN_USER}\",\"password\":\"${ADMIN_PASSWORD}\"}" \
+    "${LOCAL_URL}/callback" 2>/dev/null || printf '000')
+  if [ "$code" = "200" ]; then
+    printf '%s\t%s' "$code" "$jar"
+  else
+    rm -f "$jar"
+    printf '%s' "$code"
+  fi
+}
+
+rest_total() {
+  # rest_total <dotted.model> [limit] -> total from /ws/rest/<model>
+  local model="$1" limit="${2:-1}"
+  [ -n "$COOKIE_JAR" ] || { printf '0'; return 0; }
+  curl -sS --max-time 60 -b "$COOKIE_JAR" \
+    "${LOCAL_URL}/ws/rest/${model}?limit=${limit}" 2>/dev/null | json_total
+}
+
+wait_for_db() {
+  local deadline=$((SECONDS + 120))
+  log "waiting for postgres"
+  until compose exec -T db pg_isready -U axelor -d axelor >/dev/null 2>&1; do
+    [ $SECONDS -lt $deadline ] || die "postgres did not become ready within 120s"
+    sleep 2
+  done
+  log "postgres: ready"
+}
+
+wait_for_ready() {
+  local timeout="$1" deadline=$((SECONDS + $1)) code
+  log "waiting for the application (up to ${timeout}s; first boot installs modules and demo data)"
+  while [ $SECONDS -lt $deadline ]; do
+    code=$(http_code /ws/public/app/info)
+    if [ "$code" = "200" ]; then
+      log "application: UP"
+      return 0
+    fi
+    sleep 5
+  done
+  compose logs --tail 120 app 2>&1 || true
+  die "application did not answer /ws/public/app/info within ${timeout}s"
+}
+
+wait_for_login() {
+  local deadline=$((SECONDS + 180)) out code
+  log "waiting for admin login (${ADMIN_USER})"
+  while [ $SECONDS -lt $deadline ]; do
+    out=$(login)
+    code="${out%%$'\t'*}"
+    if [ "$code" = "200" ]; then
+      COOKIE_JAR="${out#*$'\t'}"
+      log "admin login: OK"
+      return 0
+    fi
+    sleep 3
+  done
+  compose logs --tail 120 app 2>&1 || true
+  die "admin/${ADMIN_PASSWORD} login failed; demo dataset did not create the admin user"
+}
+
+wait_for_demo_data() {
+  local deadline=$((SECONDS + 300)) partners products companies
+  log "waiting for the demo dataset to be queryable"
+  while [ $SECONDS -lt $deadline ]; do
+    partners=$(rest_total com.axelor.apps.base.db.Partner)
+    products=$(rest_total com.axelor.apps.base.db.Product)
+    companies=$(rest_total com.axelor.apps.base.db.Company)
+    if [ "${partners:-0}" -ge 10 ] && [ "${companies:-0}" -ge 1 ]; then
+      log "demo data: partners=${partners} products=${products} companies=${companies}"
+      return 0
+    fi
+    sleep 5
+  done
+  die "demo data not visible after 300s (partners=${partners:-0}, products=${products:-0}); check APP_DEMO_DATA"
+}
+
+snapshot_exists() {
+  compose exec -T --user root db test -s /snapshot/axelor.dump >/dev/null 2>&1
+}
+
+create_snapshot() {
+  log "creating pg_dump snapshot of the seeded database"
+  compose exec -T --user root db sh -c \
+    'pg_dump -U axelor -d axelor -Fc -f /snapshot/axelor.dump.tmp && mv /snapshot/axelor.dump.tmp /snapshot/axelor.dump && chmod 644 /snapshot/axelor.dump'
+  log "snapshot: /snapshot/axelor.dump in ${PROJECT_NAME}_db-snapshot"
+}
+
+restore_snapshot() {
+  log "restoring the seeded database snapshot"
+  compose stop app >/dev/null
+  compose exec -T --user root db psql -U axelor -d postgres -v ON_ERROR_STOP=1 \
+    -c 'DROP DATABASE IF EXISTS axelor WITH (FORCE)' >/dev/null
+  compose exec -T --user root db createdb -U axelor -O axelor axelor
+  compose exec -T --user root db pg_restore -U axelor -d axelor --no-owner --no-acl /snapshot/axelor.dump
+  # Reset attachment/export scratch written by the previous run.
+  compose start app >/dev/null 2>&1 || true
+  sleep 2
+  compose exec -T app sh -c 'mkdir -p /data/attachments /data/exports /data/temps && rm -rf /data/attachments/* /data/exports/* /data/temps/*' >/dev/null 2>&1 || true
+  compose restart app >/dev/null
+  log "snapshot restored"
+}
+
+cmd_deploy() {
+  need_docker
+  log "image: ${IMAGE_NAME}"
+  log "compose project: ${PROJECT_NAME}, port: ${PORT}, browser origin: ${APP_URL}"
+  local timeout="$READY_TIMEOUT"
+  [ -n "$(compose ps -q app 2>/dev/null)" ] || timeout="$FIRST_BOOT_TIMEOUT"
+  compose up -d --build --remove-orphans
+  wait_for_db
+  wait_for_ready "$timeout"
+  wait_for_login
+  wait_for_demo_data
+  if ! snapshot_exists; then
+    create_snapshot
+  else
+    log "snapshot already present; keeping it (use './tester-env reset --fresh' to rebuild from scratch)"
+  fi
+  log "Axelor Open Suite is up: ${APP_URL} (local ${LOCAL_URL})"
+  log "login: ${ADMIN_USER} / ${ADMIN_PASSWORD}"
+}
+
+cmd_reset() {
+  need_docker
+  local fresh=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --fresh) fresh=1; shift ;;
+      *) die "unknown reset option: $1" ;;
+    esac
+  done
+
+  if [ -n "$fresh" ] || ! snapshot_exists; then
+    log "no usable snapshot (or --fresh): removing containers and volumes for a clean first boot"
+    compose down -v --remove-orphans >/dev/null 2>&1 || true
+    log "starting from scratch (rebuilds/reinstalls modules and imports demo data; slow path)"
+    compose up -d --build
+    wait_for_db
+    wait_for_ready "$FIRST_BOOT_TIMEOUT"
+    wait_for_login
+    wait_for_demo_data
+    create_snapshot
+  else
+    local timeout="$READY_TIMEOUT"
+    restore_snapshot
+    wait_for_ready "$timeout"
+    wait_for_login
+    wait_for_demo_data
+  fi
+  log "reset complete: seeded baseline restored at ${APP_URL}"
+}
+
+cmd_verify() {
+  need_docker
+  local code partners products companies users
+  code=$(http_code /ws/public/app/info)
+  [ "$code" = "200" ] || die "app info endpoint returned HTTP ${code}"
+  log "app info: HTTP 200"
+
+  local out
+  out=$(login)
+  code="${out%%$'\t'*}"
+  [ "$code" = "200" ] || die "admin login returned HTTP ${code}"
+  COOKIE_JAR="${out#*$'\t'}"
+  log "login ${ADMIN_USER}: HTTP 200"
+
+  partners=$(rest_total com.axelor.apps.base.db.Partner)
+  products=$(rest_total com.axelor.apps.base.db.Product)
+  companies=$(rest_total com.axelor.apps.base.db.Company)
+  users=$(rest_total com.axelor.auth.db.User)
+
+  log "partners=${partners} products=${products} companies=${companies} users=${users}"
+  [ "${partners:-0}" -ge 10 ] || die "demo dataset missing: expected >=10 partners, got ${partners:-0}"
+  [ "${companies:-0}" -ge 1 ] || die "demo dataset missing: expected >=1 company, got ${companies:-0}"
+  [ "${users:-0}" -ge 2 ] || die "demo dataset missing: expected >=2 users, got ${users:-0}"
+  log "verify: OK"
+}
+
+cmd_stop() {
+  need_docker
+  log "stopping ${PROJECT_NAME} (data and snapshot volumes preserved)"
+  compose stop
+  log "stopped"
+}
+
+cmd_status() {
+  need_docker
+  log "project: ${PROJECT_NAME}"
+  compose ps 2>/dev/null || log "no compose state"
+  local code snapshot="absent"
+  snapshot_exists && snapshot="present"
+  code=$(http_code /ws/public/app/info)
+  log "app info: HTTP ${code}"
+  log "url: ${LOCAL_URL} (browser origin ${APP_URL})"
+  log "login: ${ADMIN_USER} / ${ADMIN_PASSWORD}"
+  log "image: ${IMAGE_NAME}"
+  log "db snapshot: ${snapshot}"
+}
+
+cmd_logs() {
+  need_docker
+  local service="${1:-}"
+  if [ -n "$service" ]; then
+    compose logs -f --tail=200 "$service"
+  else
+    compose logs -f --tail=100
+  fi
+}
+
+usage() {
+  cat <<EOF
+Usage: ./tester-env <command> [--run-id ID] [--port PORT]
+
+Builds Axelor Open Suite from this editable checkout (open-suite-webapp
+v9.2.1 + modules/axelor-open-suite v9.2.1) and runs it with postgres:16.
+
+Commands:
+  deploy   Build the image from source, start app+db, wait for module install
+           and the demo dataset, log in as admin, and snapshot the seeded
+           database with pg_dump.
+  reset    Restore the post-deploy pg_dump snapshot into a clean database and
+           restart the app (seconds). With --fresh, or when no snapshot exists,
+           remove containers+volumes and repeat the slow first boot instead.
+  verify   Assert app info, admin login, and demo dataset counts through the
+           REST API.
+  stop     Stop app+db containers, preserving data and snapshot volumes.
+  status   Show compose state, health, URL, credentials and snapshot presence.
+  logs     Follow logs; pass a service name (app|db).
+  help     This message.
+
+Environment:
+  IMAGE_TAG                    Image name (default tester-env-axelor:dev;
+                               scripts/rl-env sets a content-addressed tag)
+  RUN_ID                       Scopes the compose project/containers/volumes
+  PORT                         Host port for the web UI (default 18920)
+  TESTER_ENV_BROWSER_ORIGIN    Browser-visible origin (default http://localhost:PORT)
+  AXELOR_ADMIN_USER/PASSWORD   Seeded admin credentials (default admin/admin)
+  APP_MODE                     Axelor application.mode (default dev)
+  APP_LANGUAGE                 UI locale (default en; demo data ships en and fr)
+  APP_DEMO_DATA                Import the in-tree demo dataset (default true)
+  APP_LOAD_APPS                studio.apps.install value (default all)
+  JAVA_XMX                     App heap (default 4096m)
+  AXELOR_READY_TIMEOUT         Seconds to wait for the app after restore (1800)
+  AXELOR_FIRST_BOOT_TIMEOUT    Seconds to wait on first boot (3600)
+
+Deterministic credentials come from the demo dataset
+(axelor-base/src/main/resources/apps/demo-data/en/auth_user.csv):
+  admin/admin (admins), demo/demo (users) and role-scoped demo users.
+EOF
+}
+
+main() {
+  local command="" positional=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --run-id) RUN_ID="${2:-}"; shift 2 ;;
+      --run-id=*) RUN_ID="${1#*=}"; shift ;;
+      --port) PORT="${2:-}"; shift 2 ;;
+      --port=*) PORT="${1#*=}"; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) positional+=("$1"); shift ;;
+    esac
+  done
+  command="${positional[0]:-help}"
+  set -- "${positional[@]:1}"
+
+  refresh_names
+
+  case "$command" in
+    deploy) cmd_deploy "$@" ;;
+    reset) cmd_reset "$@" ;;
+    verify) cmd_verify ;;
+    stop) cmd_stop ;;
+    status) cmd_status ;;
+    logs) cmd_logs "${1:-}" ;;
+    help) usage ;;
+    *) usage >&2; exit 2 ;;
+  esac
+}
+
+main "$@"

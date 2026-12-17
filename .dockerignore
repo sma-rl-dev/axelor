@@ -1,0 +1,15 @@
+.git
+.gitignore
+.gitlab-ci.yml
+.dockerignore
+build
+**/build
+.gradle
+**/.gradle
+**/node_modules
+**/dist
+**/.yarn/cache
+**/.yarn/unplugged
+**/install-state.gz
+webapps
+*.log
