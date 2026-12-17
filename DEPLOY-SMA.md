@@ -7,9 +7,9 @@ Fork (modules): https://github.com/sma-rl-dev/axelor-open-suite
 Tested refs: open-suite-webapp **v9.2.1** @ `a61e9206f00a40eb5b3cc83bd035e77efba61905`,
 nested submodule `modules/axelor-open-suite` **v9.2.1** @ `8d48b7f96f54d674c380881ce505f9ae0d4f35bf`.
 
-Status: `forked_submodule` (fork-backed submodule in the corpus repo at `apps/axelor`;
-deploy/verify/reset/browser-smoke proven from the prospect checkout, proof run from
-the submodule path pending).
+Status: `forked_submodule` (fork-backed submodule in the corpus repo at
+`apps/axelor`; deploy/verify/reset and the post-reset browser verification proven
+from the fork path alone — see the 2026-12-17 fork-path proof run below).
 
 ## Editable source layout
 
@@ -114,6 +114,33 @@ Two upstream repos, both under our control:
 | `AXELOR_ADMIN_USER/PASSWORD` | `admin/admin` | seeded admin credentials |
 | `AXELOR_READY_TIMEOUT` | `1800` | seconds to wait after restore |
 | `AXELOR_FIRST_BOOT_TIMEOUT` | `3600` | seconds to wait on first boot |
+
+## 2026-12-17 fork-path proof run
+
+Executed entirely from the submodule checkout `apps/axelor` — fork branch
+`tester-env-baseline` + sma-rl-dev nested submodule + tooling commit alone; the
+image `tester-env-axelor:dev` (989 MB, id `5fcebf54aea2`) was NOT rebuilt:
+
+- `./tester-env status`: project `tester-env-axelor`, app + db healthy, app info
+  HTTP 200, admin/admin, snapshot present.
+- `./tester-env verify` (pre-reset): OK — partners=75 products=79 companies=1 users=24.
+- `./tester-env reset`: snapshot restore, exit 0, **145s** (2:24.72) — app UP,
+  admin login OK, demo data partners=75 products=79 companies=1.
+- `./tester-env verify` (post-reset): OK — **identical counts**
+  partners=75 products=79 companies=1 users=24.
+- Post-reset browser verification (browser-checker, PASS): login admin/admin;
+  seeded Contacts cards view "1 to 32 of 32"; the smoke record "Smoke Test
+  Partner" / P0076 absent (highest reference P0075); seeded detail form browsable
+  (P0042 GARCIA Steven, main company P0040 TGM Consulting, related contacts,
+  created 17/12/2026).
+- Final cleanup (last stack use; browser work complete): `./tester-env stop`, then
+  `docker compose -p tester-env-axelor -f docker-compose.tester-env.yml
+  --project-directory <corpus>/apps/axelor down -v --remove-orphans` — removed
+  containers `tester-env-axelor-app-1` / `tester-env-axelor-db-1`, volumes
+  `tester-env-axelor_{db-data,db-snapshot,app-data}`, network
+  `tester-env-axelor_default`. Post-checks: no tester-env-axelor containers
+  (`docker ps -a`) or volumes (`docker volume ls`), port 18920 closed
+  (curl HTTP 000); image `tester-env-axelor:dev` kept for the next deploy.
 
 ## Browser origin note
 
